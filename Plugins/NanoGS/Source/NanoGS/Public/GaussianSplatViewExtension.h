@@ -10,7 +10,7 @@ class FGaussianSplatSceneProxy;
 /**
  * Scene View Extension for Gaussian Splatting
  * Manages registration of Gaussian Splat scene proxies.
- * Actual rendering is handled by PostOpaqueRenderDelegate in FGaussianSplattingModule.
+ * Routes the mobile LDR view callback to the NanoGS renderer.
  */
 class NANOGS_API FGaussianSplatViewExtension : public FSceneViewExtensionBase
 {
@@ -27,6 +27,7 @@ public:
 	virtual void PreRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InView) override;
 	virtual void PreRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& InViewFamily) override;
 	virtual void PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& InViewFamily) override;
+	virtual void PostRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InView) override;
 
 	virtual void PostRenderBasePassDeferred_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InView, const FRenderTargetBindingSlots& RenderTargets, TRDGUniformBufferRef<FSceneTextureUniformParameters> SceneTextures) override;
 

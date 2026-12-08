@@ -53,7 +53,17 @@ public:
 	static bool BuildClusterHierarchy(
 		TArray<FGaussianSplatData>& InOutSplats,
 		FGaussianClusterHierarchy& OutHierarchy,
-		const FBuildSettings& Settings = FBuildSettings());
+		const FBuildSettings& Settings);
+
+	// Overload with default settings. Kept out of the default-argument form above:
+	// clang (NDK r27) rejects constructing the nested FBuildSettings, whose members
+	// use default member initializers, before the enclosing class is complete.
+	static bool BuildClusterHierarchy(
+		TArray<FGaussianSplatData>& InOutSplats,
+		FGaussianClusterHierarchy& OutHierarchy)
+	{
+		return BuildClusterHierarchy(InOutSplats, OutHierarchy, FBuildSettings());
+	}
 
 private:
 	/**

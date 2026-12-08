@@ -1,7 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 // Purpose: Frustum culling and LOD selection at cluster level for Nanite-style optimization
-// Outputs list of visible clusters with LOD selection info
+// Outputs visibility, selected clusters and indirect draw counts.
 
 #include "/Engine/Private/Common.ush"
 #include "/Plugin/NanoGS/Private/GaussianDataTypes.ush"
@@ -9,9 +9,7 @@
 // Input: All clusters
 StructuredBuffer<FGaussianGPUCluster> ClusterBuffer;
 
-// Output: Visible cluster indices and count
-// Each entry is packed: lower 24 bits = cluster index, upper 8 bits = use LOD flag
-RWStructuredBuffer<uint> VisibleClusterBuffer;
+// Visible cluster count for diagnostics.
 RWStructuredBuffer<uint> VisibleClusterCountBuffer;
 
 // Indirect draw argument buffer for GPU-driven rendering
@@ -59,26 +57,8 @@ float LODBias;            // Bias to shift LOD selection (+/- to prefer coarser/
 // Frustum planes in world space (extracted from ViewProjection matrix)
 // Each plane: float4(normal.xyz, distance)
 float4 FrustumPlanes[6];
-
-// Pack cluster index and LOD flag into single uint
-// Bits 0-23: cluster index (supports up to 16M clusters)
-// Bit 24: use LOD splats flag (1 = use LOD splats, 0 = use original splats)
-uint PackClusterInfo(uint clusterIndex, bool useLOD)
-{
-	return (clusterIndex & 0x00FFFFFF) | (useLOD ? 0x01000000 : 0);
-}
-
-// Unpack cluster index from packed value
-uint UnpackClusterIndex(uint packed)
-{
-	return packed & 0x00FFFFFF;
-}
-
-// Unpack LOD flag from packed value
-bool UnpackUseLOD(uint packed)
-{
-	return (packed & 0x01000000) != 0;
-}
+float4 OtherEyeFrustumPlanes[6];
+uint UseOtherEyeFrustum;
 
 // Calculate projected error (resolution-independent, like Nanite)
 // ScreenHeight here is actually max(ProjMatrix[0][0], ProjMatrix[1][1]) = 1/tan(HalfFOV)
@@ -97,18 +77,17 @@ float CalculateProjectedError(float worldSpaceError, float distanceToCamera)
 
 // Test if a sphere is potentially visible (intersects or inside frustum)
 // Returns true if sphere should be considered visible
-bool IsSphereInFrustum(float3 center, float radius)
+bool IsSphereInFrustum(float3 center, float radius, bool bOtherEye)
 {
 	// Test against all 6 frustum planes
 	// A sphere is culled only if it's completely outside any single plane
 	[unroll]
 	for (int i = 0; i < 6; i++)
 	{
-		float3 normal = FrustumPlanes[i].xyz;
-		float distance = FrustumPlanes[i].w;
+		float4 plane = bOtherEye ? OtherEyeFrustumPlanes[i] : FrustumPlanes[i];
 
 		// Signed distance from sphere center to plane
-		float dist = dot(normal, center) + distance;
+		float dist = dot(plane.xyz, center) + plane.w;
 
 		// If sphere is completely behind plane (outside frustum), cull it
 		if (dist < -radius)
@@ -178,9 +157,8 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float worldRadius = cluster.BoundingSphere.w * maxScale;
 
 	// Frustum culling test
-	bool isVisible = IsSphereInFrustum(worldCenter.xyz, worldRadius);
-
-	if (!isVisible)
+	if (!IsSphereInFrustum(worldCenter.xyz, worldRadius, false)
+		&& (UseOtherEyeFrustum == 0 || !IsSphereInFrustum(worldCenter.xyz, worldRadius, true)))
 	{
 		return;
 	}
@@ -188,7 +166,6 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// LOD Selection: Walk up the parent chain to find the coarsest cluster
 	// whose projected error is still below the threshold
 	// This determines which cluster should be used for debug visualization
-	bool useLOD = false;
 	uint selectedClusterID = clusterIndex;  // Default to leaf cluster
 
 	// Calculate distance from camera to cluster center
@@ -199,7 +176,6 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	if (DebugForceLODLevel == 0)
 	{
 		// Force leaf cluster only - skip LOD walk-up
-		useLOD = false;
 		selectedClusterID = clusterIndex;
 	}
 	else if (DebugForceLODLevel > 0)
@@ -216,7 +192,6 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			if (currentCluster.LODLevel >= targetLODLevel)
 			{
 				selectedClusterID = currentClusterIdx;
-				useLOD = (currentClusterIdx != clusterIndex);
 				break;
 			}
 
@@ -225,7 +200,6 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			{
 				// Reached root without finding target level - use current (highest available)
 				selectedClusterID = currentClusterIdx;
-				useLOD = (currentClusterIdx != clusterIndex);
 				break;
 			}
 
@@ -264,7 +238,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			if (projectedError < ErrorThreshold)
 			{
 				selectedClusterID = currentCluster.ParentIndex;
-				useLOD = true;
+
 				currentClusterIdx = currentCluster.ParentIndex;
 				// Continue walking up to find the coarsest acceptable cluster
 			}
@@ -275,10 +249,8 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		}
 	}
 
-	// Atomically append to visible cluster list with LOD info
-	uint visibleIndex;
-	InterlockedAdd(VisibleClusterCountBuffer[0], 1, visibleIndex);
-	VisibleClusterBuffer[visibleIndex] = PackClusterInfo(clusterIndex, useLOD);
+	// Rendering uses the visibility bitmap and selected clusters, keeping this pass within eight UAVs.
+	InterlockedAdd(VisibleClusterCountBuffer[0], 1);
 
 	// Atomically add this cluster's splat count to indirect draw instance count
 	// IndirectDrawArgsBuffer[1] is InstanceCount in the draw indirect args structure

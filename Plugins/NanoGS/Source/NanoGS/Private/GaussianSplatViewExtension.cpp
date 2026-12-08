@@ -2,6 +2,7 @@
 
 #include "GaussianSplatViewExtension.h"
 #include "GaussianSplatSceneProxy.h"
+#include "NanoGS.h"
 #include "RenderGraphBuilder.h"
 
 FGaussianSplatViewExtension* FGaussianSplatViewExtension::Instance = nullptr;
@@ -73,6 +74,11 @@ void FGaussianSplatViewExtension::PreRenderViewFamily_RenderThread(FRDGBuilder& 
 
 void FGaussianSplatViewExtension::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& InViewFamily)
 {
+}
+
+void FGaussianSplatViewExtension::PostRenderView_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InView)
+{
+	FNanoGSModule::Get().OnPostRenderView_RenderThread(GraphBuilder, InView);
 }
 
 void FGaussianSplatViewExtension::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InView, const FRenderTargetBindingSlots& RenderTargets, TRDGUniformBufferRef<FSceneTextureUniformParameters> SceneTextures)

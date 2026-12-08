@@ -11,9 +11,11 @@
 #include "SceneViewExtension.h"
 #include "Misc/CoreDelegates.h"
 #include "Engine/Engine.h"
+#include "RenderUtils.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "SceneView.h"
+#include "SceneRendering.h"
 #include "ScreenPass.h"
 
 #define LOCTEXT_NAMESPACE "FNanoGSModule"
@@ -64,6 +66,14 @@ TAutoConsoleVariable<int32> CVarDebugForceLODLevel(
 	TEXT("  1+: Force specific LOD level (1 = first parent level, 2 = second, etc.)\n")
 	TEXT("Note: Higher levels have fewer, coarser splats. Max level depends on asset size.\n")
 	TEXT("Use with gs.ShowClusterBounds 2 to visualize which LOD level is being rendered."),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarMobileXRCullUnion(
+	TEXT("gs.MobileXRCullUnion"),
+	0,
+	TEXT("Coarse frustum culling for Mobile LDR Multi-View.\n")
+	TEXT(" 0: Cull objects and clusters against the eye being rendered.\n")
+	TEXT(" 1: Keep objects and clusters when either eye intersects their bounds."),
 	ECVF_RenderThreadSafe);
 
 // Export for other modules
@@ -117,7 +127,46 @@ void FNanoGSModule::OnPostEngineInit()
 	}
 }
 
+static bool UsesMobileLDROutput(const FSceneView& View)
+{
+	return IsMobilePlatform(View.GetShaderPlatform()) && !IsMobileHDR()
+		&& View.Family && View.Family->bResolveScene
+		&& !View.bIsSceneCapture && !View.bIsReflectionCapture && !View.bIsPlanarReflection;
+}
+
 void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters& Parameters)
+{
+	if (Parameters.View && !UsesMobileLDROutput(*Parameters.View))
+	{
+		RenderSplats_RenderThread(Parameters, false);
+	}
+}
+
+void FNanoGSModule::OnPostRenderView_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View)
+{
+	if (!View.bIsViewInfo || !UsesMobileLDROutput(View) || !View.Family->RenderTarget)
+	{
+		return;
+	}
+
+	// Mobile Forward can resolve MSAA directly to the XR swapchain. At this point
+	// the view-family output is ready, irrespective of how the renderer reached it.
+	FRDGTextureRef Output = TryCreateViewFamilyTexture(GraphBuilder, *View.Family);
+	if (!Output)
+	{
+		return;
+	}
+
+	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(View);
+	FPostOpaqueRenderParameters Parameters;
+	Parameters.GraphBuilder = &GraphBuilder;
+	Parameters.View = &ViewInfo;
+	Parameters.ColorTexture = Output;
+	Parameters.ViewportRect = ViewInfo.ViewRect;
+	RenderSplats_RenderThread(Parameters, true);
+}
+
+void FNanoGSModule::RenderSplats_RenderThread(FPostOpaqueRenderParameters& Parameters, bool bCompositeToViewFamily)
 {
 	FGaussianSplatViewExtension* Ext = FGaussianSplatViewExtension::Get();
 	if (!Ext || !Parameters.GraphBuilder || !Parameters.View)
@@ -126,7 +175,7 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 	}
 
 	FRDGBuilder& GraphBuilder = *Parameters.GraphBuilder;
-	const FSceneView* SceneView = reinterpret_cast<const FSceneView*>(Parameters.View);
+	const FSceneView* SceneView = Parameters.View;
 
 	TArray<FGaussianSplatSceneProxy*> Proxies;
 	Ext->GetRegisteredProxies(Proxies);
@@ -156,14 +205,69 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 		return;
 	}
 
+	const FViewInfo& ViewInfo = *Parameters.View;
+	const FIntRect SplatRect = FGaussianSplatRenderer::GetSplatRenderRect(ViewInfo);
+	FIntRect OutputRect = SplatRect;
+	if (bCompositeToViewFamily)
+	{
+		// Match the rectangle submitted to OpenXR, including its swapchain offset.
+		OutputRect = ViewInfo.PrimaryScreenPercentageMethod == EPrimaryScreenPercentageMethod::RawOutput
+			? ViewInfo.ViewRect : ViewInfo.UnscaledViewRect;
+
+		if (SplatRect.IsEmpty() || OutputRect.IsEmpty() || OutputRect.Min.X < 0 || OutputRect.Min.Y < 0
+			|| OutputRect.Max.X > ColorTexture->Desc.Extent.X || OutputRect.Max.Y > ColorTexture->Desc.Extent.Y)
+		{
+			return;
+		}
+	}
+
 	int32 DebugMode = CVarShowClusterBounds.GetValueOnRenderThread();
+
+	// Mobile Multi-View uses array layers for the eye targets. Each view callback
+	// composites only into the layer associated with that eye.
+	int32 ViewIndex = 0;
+	if (SceneView->Family)
+	{
+		const int32 FoundIndex = SceneView->Family->Views.Find(SceneView);
+		ViewIndex = FoundIndex != INDEX_NONE ? FoundIndex : FMath::Max(SceneView->StereoViewIndex, 0);
+	}
+	const bool bLayeredSceneColor = ColorTexture->Desc.ArraySize > 1;
+	const int32 OutputSlice = bCompositeToViewFamily && SceneView->StereoViewIndex >= 0
+		? SceneView->StereoViewIndex : ViewIndex;
+	if (bLayeredSceneColor && OutputSlice >= ColorTexture->Desc.ArraySize)
+	{
+		return;
+	}
+	const int16 SceneColorSlice = bLayeredSceneColor ? static_cast<int16>(OutputSlice) : -1;
+
+	const bool bMobileXRMultiView = bCompositeToViewFamily && bLayeredSceneColor && ViewInfo.bIsMobileMultiViewEnabled;
+	const FSceneView* OtherEye = nullptr;
+	if (bMobileXRMultiView && CVarMobileXRCullUnion.GetValueOnRenderThread() != 0)
+	{
+		const FSceneView* PrimaryEye = SceneView->GetPrimarySceneView();
+		const FSceneView* SecondaryEye = PrimaryEye->GetInstancedSceneView();
+		if (SecondaryEye)
+		{
+			if (SceneView == PrimaryEye)
+			{
+				OtherEye = SecondaryEye;
+			}
+			else if (SceneView == SecondaryEye)
+			{
+				OtherEye = PrimaryEye;
+			}
+		}
+	}
 
 	// Create intermediate render target for sRGB-space alpha blending.
 	// Gaussian splatting trains in sRGB space, so blending must happen in sRGB space
 	// to produce correct colors. After compositing, we convert sRGB→linear for SceneColor.
+	// This RT is private to one eye, so it never needs to be layered.
 	FRDGTextureDesc IntermediateDesc = FRDGTextureDesc::Create2D(
-		ColorTexture->Desc.Extent,
-		PF_FloatRGBA,  // Need alpha channel for accumulation tracking
+		bCompositeToViewFamily ? SplatRect.Max : ColorTexture->Desc.Extent,
+		// Use the blendable mobile Vulkan format validated on-device. Retain
+		// the original floating-point accumulation on other shader platforms.
+		IsVulkanMobilePlatform(ViewInfo.GetShaderPlatform()) ? PF_B8G8R8A8 : PF_FloatRGBA,
 		FClearValueBinding(FLinearColor::Transparent),
 		TexCreate_RenderTargetable | TexCreate_ShaderResource);
 	FRDGTexture* IntermediateTexture = GraphBuilder.CreateTexture(IntermediateDesc, TEXT("GaussianSplatIntermediateRT"));
@@ -174,9 +278,12 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 	// Bind velocity texture for TAA/TSR motion vector output
 	if (VelocityTexture)
 	{
-		Pass1Parameters->RenderTargets[1] = FRenderTargetBinding(VelocityTexture, ERenderTargetLoadAction::ELoad);
+		const int16 VelocitySlice = VelocityTexture->Desc.ArraySize > 1 ? SceneColorSlice : -1;
+		Pass1Parameters->RenderTargets[1] = FRenderTargetBinding(VelocityTexture, ERenderTargetLoadAction::ELoad, 0, VelocitySlice);
 	}
-	if (DepthTexture)
+	// FDepthStencilBinding cannot select a layer of the depth target for this
+	// single-eye pass. Keep the depth/stencil attachment for unlayered views.
+	if (DepthTexture && !bLayeredSceneColor)
 	{
 		// Enable depth writes so TSR/TAA can properly detect disocclusion
 		// Splats will write their center depth for each rendered pixel
@@ -209,9 +316,10 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 		};
 		TArray<FProxyRenderInfo> VisibleProxies;
 		uint32 TotalSplatCount = 0;
-		bool bAllNanite = true;  // True if every visible proxy supports compaction
 
-		FVector CameraLocation = SceneView->ViewLocation;
+		const FVector CameraLocation = OtherEye
+			? (SceneView->ViewMatrices.GetViewOrigin() + OtherEye->ViewMatrices.GetViewOrigin()) * 0.5
+			: SceneView->ViewLocation;
 
 		for (FGaussianSplatSceneProxy* Proxy : Proxies)
 		{
@@ -220,7 +328,12 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 			if (!Proxy->IsShown(SceneView)) continue;
 
 			const FBoxSphereBounds& Bounds = Proxy->GetBounds();
-			if (!SceneView->ViewFrustum.IntersectBox(Bounds.Origin, Bounds.BoxExtent)) continue;
+			// Also accept the other eye's frustum when stereo-union culling is enabled.
+			if (!SceneView->ViewFrustum.IntersectBox(Bounds.Origin, Bounds.BoxExtent)
+				&& (!OtherEye || !OtherEye->ViewFrustum.IntersectBox(Bounds.Origin, Bounds.BoxExtent)))
+			{
+				continue;
+			}
 
 			FGaussianSplatGPUResources* GPUResources = Proxy->GetGPUResources();
 			if (!GPUResources || !GPUResources->IsValid()) continue;
@@ -232,12 +345,6 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 			Info.bUseLODRendering = GPUResources->bEnableNanite && GPUResources->bHasLODSplats;
 			Info.DistanceToCamera = FVector::Dist(Bounds.Origin, CameraLocation);
 			VisibleProxies.Add(Info);
-
-			// All proxies must support Nanite compaction for the fast global path
-			if (!GPUResources->bEnableNanite || !GPUResources->bHasClusterData || !GPUResources->bSupportsCompaction)
-			{
-				bAllNanite = false;
-			}
 		}
 
 		// Sort by distance: closer proxies first (get budget priority when MaxRenderBudget is active)
@@ -253,55 +360,15 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 			TotalSplatCount += (uint32)Info.Proxy->GetSplatCount();
 		}
 
-		// Safety: global accumulator only supports up to MAX_PROXY_COUNT proxies
-		if ((uint32)VisibleProxies.Num() > FGaussianGlobalAccumulator::MAX_PROXY_COUNT)
-		{
-			bAllNanite = false;
-		}
-
 		if (TotalSplatCount == 0)
 		{
 			return;
 		}
 
-		// Check camera-static skip: if nothing has changed, skip Phase 1+2 and reuse cached sort
-		// Use ProjectionNoAAMatrix to ignore TSR/TAA per-frame jitter that changes every frame
-		FMatrix CurrentVP = SceneView->ViewMatrices.GetViewMatrix() * SceneView->ViewMatrices.GetProjectionNoAAMatrix();
-		int32 CurrentDebugMode = DebugMode;
-		int32 CurrentDebugForceLODLevel = CVarDebugForceLODLevel.GetValueOnRenderThread();
-
-		bool bCanSkip = GlobalAccumulator->bHasCachedSortData &&
-			GlobalAccumulator->CachedTotalSplatCount == TotalSplatCount &&
-			GlobalAccumulator->CachedViewProjectionMatrix.Equals(CurrentVP, 0.0f);
-
-		if (bCanSkip)
-		{
-			for (const FProxyRenderInfo& Info : VisibleProxies)
-			{
-				FGaussianSplatGPUResources* GPUResources = Info.Proxy->GetGPUResources();
-				float ProxyErrorThreshold = FMath::Max(0.1f, Info.Proxy->GetLODErrorThreshold());
-				if (!GPUResources->bHasCachedSortData ||
-					!GPUResources->CachedViewProjectionMatrix.Equals(CurrentVP, 0.0f) ||
-					!GPUResources->CachedLocalToWorld.Equals(Info.LocalToWorld, 0.0f) ||
-					GPUResources->CachedOpacityScale != Info.Proxy->GetOpacityScale() ||
-					GPUResources->CachedSplatScale != Info.Proxy->GetSplatScale() ||
-					GPUResources->CachedErrorThreshold != ProxyErrorThreshold ||
-					GPUResources->CachedDebugMode != CurrentDebugMode ||
-					GPUResources->CachedDebugForceLODLevel != CurrentDebugForceLODLevel)
-				{
-					bCanSkip = false;
-					break;
-				}
-			}
-		}
-
-		// Grab index buffer from the first proxy (all proxies use identical quad geometry)
-		FBufferRHIRef SharedIndexBuffer;
-		if (VisibleProxies.Num() > 0)
-		{
-			FGaussianSplatGPUResources* FirstRes = VisibleProxies[0].Proxy->GetGPUResources();
-			SharedIndexBuffer = FirstRes ? FirstRes->IndexBuffer : FBufferRHIRef();
-		}
+		// Match the unjittered projection used to build the splat view data.
+		const FMatrix CurrentVP = SceneView->ViewMatrices.GetViewMatrix() * SceneView->ViewMatrices.GetProjectionNoAAMatrix();
+		const FMatrix OtherEyeVP = OtherEye ? OtherEye->ViewMatrices.GetViewProjectionMatrix() : FMatrix::Identity;
+		const int32 CurrentDebugForceLODLevel = CVarDebugForceLODLevel.GetValueOnRenderThread();
 
 		FGaussianGlobalAccumulator* RawAccumulator = GlobalAccumulator.Get();
 
@@ -315,16 +382,24 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 			MaxRenderBudget = 0;  // Unlimited — debug mode overrides budget
 		}
 
-		GraphBuilder.AddPass(
-			RDG_EVENT_NAME("GaussianSplat_RenderToIntermediate"),
-			Pass1Parameters,
-			ERDGPassFlags::Raster,
-			[SceneView, VisibleProxies, TotalSplatCount, bCanSkip, bAllNanite, RawAccumulator,
-			 SharedIndexBuffer, CurrentVP, CurrentDebugMode,
+		struct FGaussianDrawState
+		{
+			FBufferRHIRef IndexBuffer;
+			uint32 SplatCount = 0;
+			bool bIndirect = false;
+		};
+		FGaussianDrawState* DrawState = GraphBuilder.AllocObject<FGaussianDrawState>();
+
+		FRDGPassRef ComputePass = GraphBuilder.AddPass(
+			RDG_EVENT_NAME("GaussianSplat_PrepareViewData"),
+			// The accumulator owns its RHI buffers and manages their transitions.
+			ERDGPassFlags::None | ERDGPassFlags::NeverParallel,
+			[SceneView, OtherEye, VisibleProxies, TotalSplatCount, RawAccumulator,
+			 DrawState, CurrentVP, OtherEyeVP, ViewSize = SplatRect.Size(),
 			 CurrentDebugForceLODLevel, DebugMode, MaxRenderBudget](FRHICommandListImmediate& RHICmdList)
 			{
 				if (!SceneView) return;
-				SCOPED_DRAW_EVENT(RHICmdList, GaussianSplatRendering_Global);
+				SCOPED_DRAW_EVENT(RHICmdList, GaussianSplatPrepareViewData);
 
 				// SAFETY CHECK: Re-validate all proxies before rendering.
 				// Proxies may have been destroyed between when we built VisibleProxies
@@ -352,13 +427,12 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 					return;
 				}
 
+				DrawState->IndexBuffer = ValidProxies[0].Proxy->GetGPUResources()->IndexBuffer;
+
 				// Invalidate cache skip if the proxy list changed (some proxies were destroyed)
 				// This ensures we don't use stale cached data when the scene has changed
-				bool bCanSkipAdjusted = bCanSkip;
 				if (ValidProxies.Num() != VisibleProxies.Num() || NewTotalSplatCount != TotalSplatCount)
 				{
-					bCanSkipAdjusted = false;
-					// Also invalidate the global accumulator cache since proxy set changed
 					RawAccumulator->bHasCachedSortData = false;
 				}
 
@@ -370,6 +444,34 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 
 				// Ensure global buffers are large enough for all splats
 				RawAccumulator->ResizeIfNeeded(RHICmdList, NewTotalSplatCount);
+
+				// Another eye may have updated these shared buffers since this pass was queued.
+				bool bCanReuseSort = RawAccumulator->bHasCachedSortData
+					&& RawAccumulator->CachedStereoViewIndex == SceneView->StereoViewIndex
+					&& RawAccumulator->CachedViewSize == ViewSize
+					&& RawAccumulator->CachedTotalSplatCount == NewTotalSplatCount
+					&& RawAccumulator->CachedOtherEyeViewProjectionMatrix.Equals(OtherEyeVP, 0.0)
+					&& RawAccumulator->CachedViewProjectionMatrix.Equals(CurrentVP, 0.0);
+				if (bCanReuseSort)
+				{
+					for (const FProxyRenderInfo& Info : ValidProxies)
+					{
+						const FGaussianSplatGPUResources* GPUResources = Info.Proxy->GetGPUResources();
+						const float ErrorThreshold = FMath::Max(0.1f, Info.Proxy->GetLODErrorThreshold());
+						if (!GPUResources || !GPUResources->bHasCachedSortData
+							|| !GPUResources->CachedViewProjectionMatrix.Equals(RawAccumulator->CachedViewProjectionMatrix, 0.0)
+							|| !GPUResources->CachedLocalToWorld.Equals(Info.LocalToWorld, 0.0)
+							|| GPUResources->CachedOpacityScale != Info.Proxy->GetOpacityScale()
+							|| GPUResources->CachedSplatScale != Info.Proxy->GetSplatScale()
+							|| GPUResources->CachedErrorThreshold != ErrorThreshold
+							|| GPUResources->CachedDebugMode != DebugMode
+							|| GPUResources->CachedDebugForceLODLevel != CurrentDebugForceLODLevel)
+						{
+							bCanReuseSort = false;
+							break;
+						}
+					}
+				}
 
 				// Re-check if all valid proxies support Nanite compaction
 				bool bAllValidNanite = true;
@@ -401,7 +503,7 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 					// Ensure fixed-size prefix-sum buffers exist (allocated once)
 					RawAccumulator->EnsureCompactionBuffersAllocated(RHICmdList);
 
-					if (!bCanSkipAdjusted)
+					if (!bCanReuseSort)
 					{
 						// --------------------------------------------------
 						// Phase 0: Per-proxy culling + compaction + indirect args
@@ -430,7 +532,7 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 							// Cluster culling → fills ClusterVisibilityBitmap
 							FGaussianSplatRenderer::DispatchClusterCulling(
 								RHICmdList, *SceneView, GPUResources,
-								Info.LocalToWorld, Info.Proxy->GetLODErrorThreshold(), Info.bUseLODRendering);
+								Info.LocalToWorld, Info.Proxy->GetLODErrorThreshold(), Info.bUseLODRendering, OtherEye);
 
 							// Compact → fills CompactedSplatIndices + VisibleSplatCountBuffer
 							FGaussianSplatRenderer::DispatchCompactSplats(
@@ -497,6 +599,9 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 						RawAccumulator->bHasCachedSortData = true;
 						RawAccumulator->CachedTotalSplatCount = NewTotalSplatCount;
 						RawAccumulator->CachedViewProjectionMatrix = CurrentVP;
+						RawAccumulator->CachedOtherEyeViewProjectionMatrix = OtherEyeVP;
+						RawAccumulator->CachedStereoViewIndex = SceneView->StereoViewIndex;
+						RawAccumulator->CachedViewSize = ViewSize;
 
 						for (int32 i = 0; i < ValidProxies.Num(); i++)
 						{
@@ -511,7 +616,7 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 								GPUResources->CachedOpacityScale = Info.Proxy->GetOpacityScale();
 								GPUResources->CachedSplatScale = Info.Proxy->GetSplatScale();
 								GPUResources->CachedErrorThreshold = FMath::Max(0.1f, Info.Proxy->GetLODErrorThreshold());
-								GPUResources->CachedDebugMode = CurrentDebugMode;
+								GPUResources->CachedDebugMode = DebugMode;
 								GPUResources->CachedDebugForceLODLevel = CurrentDebugForceLODLevel;
 								GPUResources->bHasCachedSortData = true;
 							}
@@ -524,9 +629,8 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 						}
 					}
 
-					// Single draw call — instance count from GlobalDrawIndirectArgsBuffer
-					FGaussianSplatRenderer::DrawSplatsGlobalIndirect(
-						RHICmdList, *SceneView, RawAccumulator, SharedIndexBuffer, DebugMode);
+					DrawState->bIndirect = true;
+					DrawState->SplatCount = NewTotalSplatCount;
 				}
 				else
 				{
@@ -544,7 +648,7 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 						CappedTotalSplatCount = MaxRenderBudget;
 					}
 
-					if (!bCanSkipAdjusted)
+					if (!bCanReuseSort)
 					{
 						// --------------------------------------------------
 						// Phase 1: Per-proxy ClusterCulling + CalcViewData
@@ -565,7 +669,7 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 							{
 								FGaussianSplatRenderer::DispatchClusterCulling(
 									RHICmdList, *SceneView, GPUResources,
-									Info.LocalToWorld, Info.Proxy->GetLODErrorThreshold(), Info.bUseLODRendering);
+									Info.LocalToWorld, Info.Proxy->GetLODErrorThreshold(), Info.bUseLODRendering, OtherEye);
 							}
 
 							// CalcViewData → writes to GlobalViewDataBuffer at GlobalBaseOffset
@@ -591,6 +695,9 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 						RawAccumulator->bHasCachedSortData = true;
 						RawAccumulator->CachedTotalSplatCount = NewTotalSplatCount;
 						RawAccumulator->CachedViewProjectionMatrix = CurrentVP;
+						RawAccumulator->CachedOtherEyeViewProjectionMatrix = OtherEyeVP;
+						RawAccumulator->CachedStereoViewIndex = SceneView->StereoViewIndex;
+						RawAccumulator->CachedViewSize = ViewSize;
 
 						for (const auto& Info : ValidProxies)
 						{
@@ -602,21 +709,52 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 							GPUResources->CachedSplatScale = Info.Proxy->GetSplatScale();
 
 							GPUResources->CachedErrorThreshold = FMath::Max(0.1f, Info.Proxy->GetLODErrorThreshold());
-							GPUResources->CachedDebugMode = CurrentDebugMode;
+							GPUResources->CachedDebugMode = DebugMode;
 							GPUResources->CachedDebugForceLODLevel = CurrentDebugForceLODLevel;
 							GPUResources->bHasCachedSortData = true;
 						}
 					}
 
-					// Single draw call for ALL proxies (capped to render budget)
-					FGaussianSplatRenderer::DrawSplatsGlobal(
-						RHICmdList, *SceneView, RawAccumulator,
-						SharedIndexBuffer, (int32)CappedTotalSplatCount, DebugMode);
+					DrawState->SplatCount = CappedTotalSplatCount;
+				}
+
+				if (!bCanReuseSort)
+				{
+					RHICmdList.Transition(FRHITransitionInfo(
+						RawAccumulator->GlobalViewDataBuffer, ERHIAccess::SRVCompute, ERHIAccess::SRVGraphics));
 				}
 			}
 		);
 
-		// Pass 2: Composite intermediate sRGB RT onto SceneColor (sRGB → linear conversion)
+		// Record both passes serially on the graphics queue so the next eye can reuse
+		// the working buffers only after this eye has recorded its draw.
+		FRDGPassRef DrawPass = GraphBuilder.AddPass(
+			RDG_EVENT_NAME("GaussianSplat_RenderToIntermediate"),
+			Pass1Parameters,
+			ERDGPassFlags::Raster | ERDGPassFlags::NeverCull | ERDGPassFlags::NeverParallel,
+			[SceneView, RawAccumulator, DrawState, DebugMode](FRHICommandListImmediate& RHICmdList)
+			{
+				if (DrawState->SplatCount == 0)
+				{
+					return;
+				}
+
+				if (DrawState->bIndirect)
+				{
+					FGaussianSplatRenderer::DrawSplatsGlobalIndirect(
+						RHICmdList, *SceneView, RawAccumulator, DrawState->IndexBuffer, DebugMode);
+				}
+				else
+				{
+					FGaussianSplatRenderer::DrawSplatsGlobal(
+						RHICmdList, *SceneView, RawAccumulator,
+						DrawState->IndexBuffer, static_cast<int32>(DrawState->SplatCount), DebugMode);
+				}
+			}
+		);
+		GraphBuilder.AddPassDependency(ComputePass, DrawPass);
+
+		// Pass 2: Composite splats using the destination's color encoding.
 		// Use FGaussianCompositePassParameters to declare IntermediateTexture as an RDG-tracked
 		// shader resource input. This ensures RDG inserts the required RTV→SRV resource barrier
 		// between Pass 1 (which writes IntermediateTexture as a render target) and this pass
@@ -625,21 +763,23 @@ void FNanoGSModule::OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters&
 		ERenderTargetLoadAction CompositeColorLoadAction = (DebugMode > 0) ? ERenderTargetLoadAction::EClear : ERenderTargetLoadAction::ELoad;
 		FGaussianCompositePassParameters* Pass2Parameters = GraphBuilder.AllocParameters<FGaussianCompositePassParameters>();
 		Pass2Parameters->IntermediateTexture = IntermediateTexture;
-		Pass2Parameters->RenderTargets[0] = FRenderTargetBinding(ColorTexture, CompositeColorLoadAction);
+		Pass2Parameters->RenderTargets[0] = FRenderTargetBinding(ColorTexture, CompositeColorLoadAction, 0, SceneColorSlice);
 
+		const bool bOutputSRGB = EnumHasAnyFlags(ColorTexture->Desc.Flags, TexCreate_SRGB);
 		GraphBuilder.AddPass(
-			RDG_EVENT_NAME("GaussianSplat_CompositeToSceneColor"),
+			RDG_EVENT_NAME("GaussianSplat_Composite"),
 			Pass2Parameters,
-			ERDGPassFlags::Raster,
-			[SceneView, IntermediateTexture](FRHICommandListImmediate& RHICmdList)
+			// NeverMerge: the other eye's composite is the immediately following pass and
+			// writes the same texture at a different array slice. RDG keys render targets by
+			// texture pointer only, so merging them would produce an invalid framebuffer.
+			ERDGPassFlags::Raster | ERDGPassFlags::NeverMerge | ERDGPassFlags::NeverCull,
+			[IntermediateTexture, SplatRect, OutputRect, bCompositeToViewFamily, bOutputSRGB](FRHICommandListImmediate& RHICmdList)
 			{
-				if (!SceneView) return;
-
 				FRHITexture* IntermediateRHI = IntermediateTexture->GetRHI();
 				if (!IntermediateRHI) return;
 
 				FGaussianSplatRenderer::CompositeToSceneColor(
-					RHICmdList, *SceneView, IntermediateRHI);
+					RHICmdList, IntermediateRHI, SplatRect, OutputRect, bCompositeToViewFamily, bOutputSRGB);
 			}
 		);
 }

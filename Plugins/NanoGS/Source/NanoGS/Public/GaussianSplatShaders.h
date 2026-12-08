@@ -10,6 +10,13 @@
 #include "GaussianDataTypes.h"
 #include "GaussianClusterTypes.h"
 
+/** Compile for the existing SM5 path and for mobile Vulkan ES 3.1. */
+inline bool ShouldCompileGaussianSplatShader(const FGlobalShaderPermutationParameters& Parameters)
+{
+	return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5)
+		|| IsVulkanMobilePlatform(Parameters.Platform);
+}
+
 /**
  * Compute shader for calculating view-dependent data for each Gaussian splat
  * This runs per-frame to transform splats to screen space and evaluate spherical harmonics
@@ -62,7 +69,7 @@ class FGaussianSplatCalcViewDataCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -106,7 +113,7 @@ class FCompactSplatsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -142,7 +149,7 @@ class FPrepareIndirectArgsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 };
 
@@ -163,7 +170,7 @@ class FGaussianSplatCalcDistancesCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -191,7 +198,7 @@ class FGaussianSplatVS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 };
 
@@ -215,7 +222,7 @@ class FGaussianSplatPS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 };
 
@@ -232,14 +239,12 @@ class FGaussianSplatCompositeVS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 };
 
 /**
- * Pixel shader for the sRGB→linear composite pass
- * Reads the intermediate sRGB-blended splat accumulation texture,
- * converts to linear, and outputs for premultiplied alpha blending onto SceneColor.
+ * Composites the sRGB-blended splats onto linear SceneColor or the mobile LDR output.
  */
 class FGaussianSplatCompositePS : public FGlobalShader
 {
@@ -248,12 +253,15 @@ class FGaussianSplatCompositePS : public FGlobalShader
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_TEXTURE(Texture2D, IntermediateTexture)
-		SHADER_PARAMETER_SAMPLER(SamplerState, IntermediateSampler)
+		SHADER_PARAMETER(FVector2f, SourcePixelScale)
+		SHADER_PARAMETER(FVector2f, SourcePixelOffset)
+		SHADER_PARAMETER(uint32, bCompositeToViewFamily)
+		SHADER_PARAMETER(uint32, bOutputSRGB)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 };
 
@@ -277,7 +285,7 @@ class FRadixSortCountCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -305,7 +313,7 @@ class FRadixSortPrefixSumCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -329,7 +337,7 @@ class FRadixSortDigitPrefixSumCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -363,7 +371,7 @@ class FRadixSortScatterCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -405,7 +413,7 @@ class FClusterCullingResetCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 };
 
@@ -422,7 +430,6 @@ class FClusterCullingCS : public FGlobalShader
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_SRV(StructuredBuffer<FGaussianGPUCluster>, ClusterBuffer)
-		SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, VisibleClusterBuffer)
 		SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, VisibleClusterCountBuffer)
 		SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, IndirectDrawArgsBuffer)
 		SHADER_PARAMETER_UAV(RWStructuredBuffer<uint>, ClusterVisibilityBitmap)
@@ -437,6 +444,8 @@ class FClusterCullingCS : public FGlobalShader
 		SHADER_PARAMETER(uint32, ClusterCount)
 		SHADER_PARAMETER(uint32, LeafClusterCount)
 		SHADER_PARAMETER_ARRAY(FVector4f, FrustumPlanes, [6])
+		SHADER_PARAMETER_ARRAY(FVector4f, OtherEyeFrustumPlanes, [6])
+		SHADER_PARAMETER(uint32, UseOtherEyeFrustum)
 		// LOD selection parameters
 		SHADER_PARAMETER(FVector3f, CameraPosition)
 		SHADER_PARAMETER(float, ScreenHeight)
@@ -449,7 +458,7 @@ class FClusterCullingCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -480,7 +489,7 @@ class FGatherVisibleCountsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -513,7 +522,7 @@ class FPrefixSumVisibleCountsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		return ShouldCompileGaussianSplatShader(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)

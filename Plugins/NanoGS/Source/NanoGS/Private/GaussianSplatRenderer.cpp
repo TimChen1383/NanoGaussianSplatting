@@ -22,6 +22,19 @@
 extern TAutoConsoleVariable<int32> CVarShowClusterBounds;
 extern TAutoConsoleVariable<int32> CVarDebugForceLODLevel;
 
+// The intermediate is a single-eye texture. Its viewport starts at zero
+// for Mobile Multi-View, independently of the eye output rectangle.
+FIntRect FGaussianSplatRenderer::GetSplatRenderRect(const FSceneView& View)
+{
+	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(View);
+	const FIntRect ViewRect = ViewInfo.ViewRect;
+	if (ViewInfo.bIsMobileMultiViewEnabled)
+	{
+		return FIntRect(0, 0, ViewRect.Width(), ViewRect.Height());
+	}
+	return ViewRect;
+}
+
 // Helper: Set pixel shader velocity parameters using self-tracked previous frame data.
 // UE5's PrevViewInfo is not populated for PostOpaqueRender callbacks, so we store
 // current frame matrices and use them as "previous" data next frame.
@@ -601,7 +614,7 @@ void FGaussianSplatRenderer::DrawSplats(
 	// Set viewport using FViewInfo::ViewRect which accounts for screen percentage
 	// This matches the actual render target dimensions
 	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(View);
-	FIntRect ViewRect = ViewInfo.ViewRect;
+	const FIntRect ViewRect = GetSplatRenderRect(ViewInfo);
 	RHICmdList.SetViewport(
 		ViewRect.Min.X,
 		ViewRect.Min.Y,
@@ -1186,9 +1199,6 @@ void FGaussianSplatRenderer::DrawSplatsGlobal(
 		return;
 	}
 
-	// Transition global ViewData for graphics reads
-	RHICmdList.Transition(FRHITransitionInfo(GlobalAccumulator->GlobalViewDataBuffer, ERHIAccess::Unknown, ERHIAccess::SRVGraphics));
-
 	FGraphicsPipelineStateInitializer GraphicsPSOInit;
 	RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
 
@@ -1219,7 +1229,7 @@ void FGaussianSplatRenderer::DrawSplatsGlobal(
 	SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0x08);
 
 	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(View);
-	FIntRect ViewRect = ViewInfo.ViewRect;
+	const FIntRect ViewRect = GetSplatRenderRect(ViewInfo);
 	RHICmdList.SetViewport(
 		ViewRect.Min.X, ViewRect.Min.Y, 0.0f,
 		ViewRect.Max.X, ViewRect.Max.Y, 1.0f
@@ -1620,9 +1630,6 @@ void FGaussianSplatRenderer::DrawSplatsGlobalIndirect(
 		return;
 	}
 
-	// Transition global ViewData for graphics reads (SortKeysBuffer already in SRVGraphics)
-	RHICmdList.Transition(FRHITransitionInfo(GlobalAccumulator->GlobalViewDataBuffer, ERHIAccess::Unknown, ERHIAccess::SRVGraphics));
-
 	FGraphicsPipelineStateInitializer GraphicsPSOInit;
 	RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
 
@@ -1653,7 +1660,7 @@ void FGaussianSplatRenderer::DrawSplatsGlobalIndirect(
 	SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0x08);
 
 	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(View);
-	FIntRect ViewRect = ViewInfo.ViewRect;
+	const FIntRect ViewRect = GetSplatRenderRect(ViewInfo);
 	RHICmdList.SetViewport(
 		ViewRect.Min.X, ViewRect.Min.Y, 0.0f,
 		ViewRect.Max.X, ViewRect.Max.Y, 1.0f
@@ -1760,7 +1767,8 @@ int32 FGaussianSplatRenderer::DispatchClusterCulling(
 	FGaussianSplatGPUResources* GPUResources,
 	const FMatrix& LocalToWorld,
 	float ErrorThreshold,
-	bool bUseLODRendering)
+	bool bUseLODRendering,
+	const FSceneView* OtherEye)
 {
 	SCOPED_DRAW_EVENT(RHICmdList, GaussianSplatClusterCulling);
 
@@ -1783,7 +1791,6 @@ int32 FGaussianSplatRenderer::DispatchClusterCulling(
 	VisibilityBitmapSize = FMath::Max(VisibilityBitmapSize, 1u);
 
 	// Transition buffers for compute
-	RHICmdList.Transition(FRHITransitionInfo(GPUResources->VisibleClusterBuffer, ERHIAccess::Unknown, ERHIAccess::UAVCompute));
 	RHICmdList.Transition(FRHITransitionInfo(GPUResources->VisibleClusterCountBuffer, ERHIAccess::Unknown, ERHIAccess::UAVCompute));
 	RHICmdList.Transition(FRHITransitionInfo(GPUResources->ClusterVisibilityBitmap, ERHIAccess::Unknown, ERHIAccess::UAVCompute));
 	RHICmdList.Transition(FRHITransitionInfo(GPUResources->SelectedClusterBuffer, ERHIAccess::Unknown, ERHIAccess::UAVCompute));
@@ -1838,10 +1845,14 @@ int32 FGaussianSplatRenderer::DispatchClusterCulling(
 		// The shader transforms cluster bounds to world space, so frustum planes must also be in world space
 		FVector4f FrustumPlanes[6];
 		ExtractFrustumPlanes(View.ViewMatrices.GetViewProjectionMatrix(), FrustumPlanes);
+		FVector4f OtherEyeFrustumPlanes[6];
+		if (OtherEye)
+		{
+			ExtractFrustumPlanes(OtherEye->ViewMatrices.GetViewProjectionMatrix(), OtherEyeFrustumPlanes);
+		}
 
 		FClusterCullingCS::FParameters CullingParams;
 		CullingParams.ClusterBuffer = GPUResources->ClusterBufferSRV;
-		CullingParams.VisibleClusterBuffer = GPUResources->VisibleClusterBufferUAV;
 		CullingParams.VisibleClusterCountBuffer = GPUResources->VisibleClusterCountBufferUAV;
 		CullingParams.IndirectDrawArgsBuffer = GPUResources->IndirectDrawArgsBufferUAV;
 		CullingParams.ClusterVisibilityBitmap = GPUResources->ClusterVisibilityBitmapUAV;
@@ -1858,14 +1869,25 @@ int32 FGaussianSplatRenderer::DispatchClusterCulling(
 		for (int32 i = 0; i < 6; i++)
 		{
 			CullingParams.FrustumPlanes[i] = FrustumPlanes[i];
+			CullingParams.OtherEyeFrustumPlanes[i] = OtherEye ? OtherEyeFrustumPlanes[i] : FrustumPlanes[i];
 		}
+		CullingParams.UseOtherEyeFrustum = OtherEye ? 1u : 0u;
 
 		// LOD selection parameters
-		CullingParams.CameraPosition = FVector3f(View.ViewMatrices.GetViewOrigin());
+		const FVector ViewOrigin = View.ViewMatrices.GetViewOrigin();
+		CullingParams.CameraPosition = FVector3f(OtherEye
+			? (ViewOrigin + OtherEye->ViewMatrices.GetViewOrigin()) * 0.5
+			: ViewOrigin);
 		// Use projection matrix scaling factor for FOV-based LOD (resolution-independent, like Nanite)
 		// ProjMatrix[1][1] = 1/tan(HalfFOV_Y), depends only on FOV, not viewport pixel size
 		const FMatrix& ProjMatrix = View.ViewMatrices.GetProjectionMatrix();
 		CullingParams.ScreenHeight = FMath::Max(ProjMatrix.M[0][0], ProjMatrix.M[1][1]);
+		if (OtherEye)
+		{
+			const FMatrix& OtherProjection = OtherEye->ViewMatrices.GetProjectionMatrix();
+			const float OtherProjectionScale = FMath::Max(OtherProjection.M[0][0], OtherProjection.M[1][1]);
+			CullingParams.ScreenHeight = FMath::Max(CullingParams.ScreenHeight, OtherProjectionScale);
+		}
 		CullingParams.ErrorThreshold = FMath::Max(0.001f, ErrorThreshold);
 		CullingParams.LODBias = 0.0f;         // No bias (can be made configurable)
 		CullingParams.UseLODRendering = bUseLODRendering ? 1 : 0;
@@ -1883,7 +1905,6 @@ int32 FGaussianSplatRenderer::DispatchClusterCulling(
 
 	// Transition for potential readback (for debugging/statistics)
 	RHICmdList.Transition(FRHITransitionInfo(GPUResources->VisibleClusterCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute));
-	RHICmdList.Transition(FRHITransitionInfo(GPUResources->VisibleClusterBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute));
 
 	// Transition visibility bitmap and selected cluster buffer for CalcViewData to read
 	RHICmdList.Transition(FRHITransitionInfo(GPUResources->ClusterVisibilityBitmap, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute));
@@ -1906,14 +1927,16 @@ int32 FGaussianSplatRenderer::DispatchClusterCulling(
 	}
 
 	// Return leaf cluster count as placeholder (actual count would require GPU readback)
-	// In a real implementation, you'd use the VisibleClusterBuffer in subsequent passes
 	return GPUResources->LeafClusterCount;
 }
 
 void FGaussianSplatRenderer::CompositeToSceneColor(
 	FRHICommandListImmediate& RHICmdList,
-	const FSceneView& View,
-	FTextureRHIRef IntermediateTexture)
+	FTextureRHIRef IntermediateTexture,
+	const FIntRect& SplatRect,
+	const FIntRect& OutputRect,
+	bool bCompositeToViewFamily,
+	bool bOutputSRGB)
 {
 	SCOPED_DRAW_EVENT(RHICmdList, GaussianSplatComposite);
 
@@ -1943,17 +1966,19 @@ void FGaussianSplatRenderer::CompositeToSceneColor(
 
 	SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
 
-	const FViewInfo& ViewInfo = static_cast<const FViewInfo&>(View);
-	FIntRect ViewRect = ViewInfo.ViewRect;
 	RHICmdList.SetViewport(
-		ViewRect.Min.X, ViewRect.Min.Y, 0.0f,
-		ViewRect.Max.X, ViewRect.Max.Y, 1.0f
+		OutputRect.Min.X, OutputRect.Min.Y, 0.0f,
+		OutputRect.Max.X, OutputRect.Max.Y, 1.0f
 	);
 
 	// Set pixel shader parameters
 	FGaussianSplatCompositePS::FParameters PSParameters;
 	PSParameters.IntermediateTexture = IntermediateTexture;
-	PSParameters.IntermediateSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+	const FVector2f PixelScale = FVector2f(SplatRect.Size()) / FVector2f(OutputRect.Size());
+	PSParameters.SourcePixelScale = PixelScale;
+	PSParameters.SourcePixelOffset = FVector2f(SplatRect.Min) - FVector2f(OutputRect.Min) * PixelScale;
+	PSParameters.bCompositeToViewFamily = bCompositeToViewFamily;
+	PSParameters.bOutputSRGB = bOutputSRGB;
 	SetShaderParameters(RHICmdList, PixelShader, PixelShader.GetPixelShader(), PSParameters);
 
 	// Draw full-screen triangle (3 vertices, no index buffer)

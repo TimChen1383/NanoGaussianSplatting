@@ -30,6 +30,8 @@ public:
 	static bool IsAvailable();
 
 private:
+	friend class FGaussianSplatViewExtension;
+
 	/** View extension for Gaussian Splat rendering */
 	TSharedPtr<FGaussianSplatViewExtension, ESPMode::ThreadSafe> ViewExtension;
 
@@ -50,4 +52,6 @@ private:
 
 	/** Render callback */
 	void OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters& Parameters);
+	void OnPostRenderView_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View);
+	void RenderSplats_RenderThread(FPostOpaqueRenderParameters& Parameters, bool bCompositeToViewFamily);
 };
