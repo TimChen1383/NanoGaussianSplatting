@@ -137,10 +137,6 @@ public:
 	FBufferRHIRef ClusterBuffer;
 	FShaderResourceViewRHIRef ClusterBufferSRV;
 
-	/** Visible cluster indices buffer (written by culling shader) */
-	FBufferRHIRef VisibleClusterBuffer;
-	FUnorderedAccessViewRHIRef VisibleClusterBufferUAV;
-	FShaderResourceViewRHIRef VisibleClusterBufferSRV;
 
 	/** Visible cluster count buffer (atomic counter) */
 	FBufferRHIRef VisibleClusterCountBuffer;

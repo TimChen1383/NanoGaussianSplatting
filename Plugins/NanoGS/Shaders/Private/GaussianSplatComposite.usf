@@ -1,18 +1,15 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
-// Composite pass: converts sRGB-blended gaussian splat accumulation to linear
-// for proper integration with UE's linear SceneColor buffer.
-//
-// Gaussian splatting trains and evaluates colors in sRGB space. Alpha blending
-// must happen in sRGB space to produce correct results. The splat rendering pass
-// writes sRGB premultiplied-alpha colors to an intermediate render target.
-// This composite pass un-premultiplies, converts sRGB→linear, re-premultiplies,
-// and blends the result onto SceneColor.
+// The accumulation holds premultiplied sRGB colors. Convert the straight color
+// where needed for linear SceneColor or hardware sRGB encoding on mobile.
 
 #include "/Engine/Public/Platform.ush"
 
 Texture2D IntermediateTexture;
-SamplerState IntermediateSampler;
+float2 SourcePixelScale;
+float2 SourcePixelOffset;
+uint bCompositeToViewFamily;
+uint bOutputSRGB;
 
 // Attempt to invert UE's ACES filmic tone curve so that display-ready gaussian
 // splat colors survive tone mapping unchanged.  Uses the Narkowicz ACES fit
@@ -53,9 +50,7 @@ FCompositeVSOutput MainVS(uint VertexId : SV_VertexID)
 
 float4 MainPS(FCompositeVSOutput Input) : SV_Target0
 {
-	// Use SV_Position to load directly from intermediate RT (1:1 pixel mapping)
-	// This avoids UV scaling issues when ViewRect != full texture extent
-	int2 PixelPos = int2(Input.Position.xy);
+	int2 PixelPos = int2(Input.Position.xy * SourcePixelScale + SourcePixelOffset);
 	float4 srgbAccum = IntermediateTexture.Load(int3(PixelPos, 0));
 
 	// Early out for fully transparent pixels (no splat contribution)
@@ -64,8 +59,19 @@ float4 MainPS(FCompositeVSOutput Input) : SV_Target0
 		discard;
 	}
 
+	if (bCompositeToViewFamily && !bOutputSRGB)
+	{
+		return srgbAccum;
+	}
+
 	// Un-premultiply to recover the actual composited sRGB color
 	float3 srgbColor = srgbAccum.rgb / srgbAccum.a;
+	if (bCompositeToViewFamily)
+	{
+		float3 linearLow = srgbColor / 12.92;
+		float3 linearHigh = pow((srgbColor + 0.055) / 1.055, 2.4);
+		return float4(lerp(linearLow, linearHigh, step(0.04045, srgbColor)) * srgbAccum.a, srgbAccum.a);
+	}
 
 	// Convert sRGB to linear for UE's SceneColor buffer
 	float3 linearColor = pow(max(srgbColor, 0.0), 2.2);

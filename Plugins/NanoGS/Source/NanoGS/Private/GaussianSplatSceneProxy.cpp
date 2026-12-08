@@ -147,9 +147,6 @@ void FGaussianSplatGPUResources::ReleaseRHI()
 	ColorTextureSRV.SafeRelease();
 	DummyWhiteTexture.SafeRelease();
 	DummyWhiteTextureSRV.SafeRelease();
-	VisibleClusterBuffer.SafeRelease();
-	VisibleClusterBufferUAV.SafeRelease();
-	VisibleClusterBufferSRV.SafeRelease();
 	VisibleClusterCountBuffer.SafeRelease();
 	VisibleClusterCountBufferUAV.SafeRelease();
 	VisibleClusterCountBufferSRV.SafeRelease();
@@ -323,28 +320,6 @@ void FGaussianSplatGPUResources::CreatePerInstanceBuffers(FRHICommandListBase& R
 		}
 
 		return;
-	}
-
-	// Create visible cluster buffer (dynamic, written by culling shader)
-	// Size = max possible visible clusters (all clusters could be visible)
-	{
-		const uint32 BufferSize = ClusterCount * sizeof(uint32);
-		FRHIBufferCreateDesc Desc = FRHIBufferCreateDesc::Create(
-			TEXT("GaussianVisibleClusterBuffer"),
-			BufferSize,
-			sizeof(uint32),
-			BUF_UnorderedAccess | BUF_ShaderResource | BUF_StructuredBuffer)
-			.SetInitialState(ERHIAccess::UAVCompute);
-		VisibleClusterBuffer = RHICmdList.CreateBuffer(Desc);
-
-		VisibleClusterBufferUAV = RHICmdList.CreateUnorderedAccessView(
-			VisibleClusterBuffer, FRHIViewDesc::CreateBufferUAV()
-				.SetType(FRHIViewDesc::EBufferType::Structured)
-				.SetStride(sizeof(uint32)));
-		VisibleClusterBufferSRV = RHICmdList.CreateShaderResourceView(
-			VisibleClusterBuffer, FRHIViewDesc::CreateBufferSRV()
-				.SetType(FRHIViewDesc::EBufferType::Structured)
-				.SetStride(sizeof(uint32)));
 	}
 
 	// Create visible cluster count buffer (single uint, atomic counter)

@@ -78,9 +78,10 @@ public:
 
 	/**
 	 * Dispatch cluster culling compute shader (Nanite-style optimization)
-	 * Tests cluster bounding spheres against view frustum
+	 * Tests cluster bounding spheres against the current view and optional other eye.
 	 * @param ErrorThreshold Screen-space error threshold in pixels for LOD selection
 	 * @param bUseLODRendering If true, track unique LOD clusters for later rendering
+	 * @param OtherEye Paired view for conservative stereo visibility and shared LOD selection
 	 * @return Number of visible clusters (for statistics)
 	 */
 	static int32 DispatchClusterCulling(
@@ -89,7 +90,8 @@ public:
 		FGaussianSplatGPUResources* GPUResources,
 		const FMatrix& LocalToWorld,
 		float ErrorThreshold,
-		bool bUseLODRendering = false
+		bool bUseLODRendering = false,
+		const FSceneView* OtherEye = nullptr
 	);
 
 	// NOTE: DispatchCalcLODViewDataGPUDriven and DispatchUpdateDrawArgs have been removed
@@ -280,16 +282,17 @@ public:
 		int32 DebugMode
 	);
 
-	/**
-	 * Composite the intermediate sRGB-blended splat texture onto SceneColor.
-	 * Converts from sRGB to linear color space during compositing.
-	 * This ensures gaussian splat alpha blending happens in sRGB space
-	 * (matching 3DGS training) while still integrating with UE's linear pipeline.
-	 */
+	/** Pixel rectangle used by the splat draw for this view. */
+	static FIntRect GetSplatRenderRect(const FSceneView& View);
+
+	/** Blend the intermediate splat texture into SceneColor or the mobile LDR view output. */
 	static void CompositeToSceneColor(
 		FRHICommandListImmediate& RHICmdList,
-		const FSceneView& View,
-		FTextureRHIRef IntermediateTexture
+		FTextureRHIRef IntermediateTexture,
+		const FIntRect& SplatRect,
+		const FIntRect& OutputRect,
+		bool bCompositeToViewFamily,
+		bool bOutputSRGB
 	);
 
 private:

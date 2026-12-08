@@ -100,7 +100,10 @@ struct NANOGS_API FGaussianGlobalAccumulator
 
 	bool bHasCachedSortData = false;
 	uint32 CachedTotalSplatCount = 0;
+	int32 CachedStereoViewIndex = INDEX_NONE;
+	FIntPoint CachedViewSize = FIntPoint::ZeroValue;
 	FMatrix CachedViewProjectionMatrix = FMatrix::Identity;
+	FMatrix CachedOtherEyeViewProjectionMatrix = FMatrix::Identity;
 
 	//----------------------------------------------------------------------
 	// Previous frame data for velocity calculation (per-view)
